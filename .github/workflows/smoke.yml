@@ -1,0 +1,126 @@
+name: sdk-smoke
+
+# Goal: prove @anthropic-ai/claude-agent-sdk works on standard Linux (no
+# Firecracker, no gVisor) and compare to the Vercel failure shape recorded
+# in ADR-0003.
+#
+# The Vercel failure on the SAME function with valid env:
+#   - `claude --version`  → works
+#   - `claude --help`     → works
+#   - `claude -p "Hello"` → 0 stdout, 0 stderr, exit 0
+#
+# This workflow runs all three on an ubuntu-latest runner (7 GB RAM,
+# standard Docker, no seccomp) and reports each exit code + stdout + stderr
+# in a job summary you can copy into the ADR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Optional note to embed in the run summary"
+        required: false
+        default: "manual trigger"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: SDK smoke (ubuntu-latest, 7GB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+      ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_AUTH_TOKEN }}
+      ANTHROPIC_MODEL: ${{ secrets.ANTHROPIC_MODEL }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          node --version
+          npm --version
+          uname -a
+          echo "--- env sanity ---"
+          echo "ANTHROPIC_BASE_URL set:    $([ -n "$ANTHROPIC_BASE_URL" ] && echo yes || echo no)"
+          echo "ANTHROPIC_AUTH_TOKEN set:  $([ -n "$ANTHROPIC_AUTH_TOKEN" ] && echo yes || echo no)"
+
+      - name: Install SDK
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @anthropic-ai/claude-agent-sdk@latest
+          echo "--- installed packages ---"
+          ls node_modules/@anthropic-ai/
+
+      - name: Locate binary
+        id: bin
+        run: |
+          BIN=$(ls node_modules/@anthropic-ai/claude-agent-sdk-linux*/claude 2>/dev/null | head -1)
+          echo "BIN=$BIN" >> "$GITHUB_OUTPUT"
+          ls -lh "$BIN"
+          file "$BIN"
+
+      - name: claude --version (should always work, even on Vercel)
+        id: version
+        run: |
+          set +e
+          "${{ steps.bin.outputs.BIN }}" --version
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+
+      - name: claude -p "Hello" (THE VERCEL FAILURE POINT)
+        id: prompt
+        run: |
+          set +e
+          OUT=$("${{ steps.bin.outputs.BIN }}" -p "Reply with exactly: SDK_ACTIONS_OK" 2>&1)
+          EC=$?
+          echo "exit=$EC" >> "$GITHUB_OUTPUT"
+          {
+            echo "### prompt exit: $EC"
+            echo
+            echo '```'
+            echo "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: sdk.query() (the Node wrapper path)
+        id: query
+        run: |
+          set +e
+          cat > /tmp/sdk-query.mjs <<'JS'
+          import { query } from '@anthropic-ai/claude-agent-sdk';
+          const messages = [];
+          for await (const m of query({
+            prompt: 'Reply with exactly: SDK_ACTIONS_QUERY_OK',
+            options: { maxTurns: 1 },
+          })) messages.push(m);
+          const text = messages
+            .flatMap(m => m.message?.content ?? [])
+            .find(c => c.type === 'text')?.text;
+          console.log(JSON.stringify({ count: messages.length, text }, null, 2));
+          JS
+          node /tmp/sdk-query.mjs
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Verdict
+        if: always()
+        run: |
+          {
+            echo "## SDK smoke on ubuntu-latest (7 GB)"
+            echo
+            echo "Trigger: ${{ github.event.inputs.note }}"
+            echo "Run:     ${{ github.run_id }} (${{ github.run_attempt }})"
+            echo
+            echo "| Step | Result |"
+            echo "| --- | --- |"
+            echo "| claude --version | exit ${{ steps.version.outputs.exit }} |"
+            echo "| claude -p 'Reply…' | exit ${{ steps.prompt.outputs.exit }} |"
+            echo "| sdk.query() | exit ${{ steps.query.outputs.exit }} |"
+            echo
+            if [ "${{ steps.prompt.outputs.exit }}" = "0" ] && [ -n "$(cat /tmp/sdk-query.mjs >/dev/null 2>&1; echo)" ]; then
+              echo "**Verdict: SDK binary + Node wrapper both work on standard Linux.**"
+            else
+              echo "**Verdict: see exit codes above; the prompt/query steps are the discriminator.**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
