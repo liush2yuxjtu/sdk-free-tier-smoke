@@ -76,6 +76,11 @@ jobs:
           OUT=$("${{ steps.bin.outputs.BIN }}" -p "Reply with exactly: SDK_ACTIONS_OK" 2>&1)
           EC=$?
           echo "exit=$EC" >> "$GITHUB_OUTPUT"
+          # Echo to BOTH the regular log AND the step summary so we can see
+          # exactly what the model returned (vs the Vercel shape: 0 stdout).
+          echo "--- claude -p stdout/stderr ---"
+          echo "$OUT"
+          echo "--- end ---"
           {
             echo "### prompt exit: $EC"
             echo
@@ -88,7 +93,11 @@ jobs:
         id: query
         run: |
           set +e
-          cat > /tmp/sdk-query.mjs <<'JS'
+          # Put the script INSIDE the workspace so Node can resolve
+          # @anthropic-ai/claude-agent-sdk from ./node_modules.
+          # (Last run failed with ERR_MODULE_NOT_FOUND because the script
+          # was in /tmp, outside the package's resolution root.)
+          cat > sdk-query.mjs <<'JS'
           import { query } from '@anthropic-ai/claude-agent-sdk';
           const messages = [];
           for await (const m of query({
@@ -100,7 +109,7 @@ jobs:
             .find(c => c.type === 'text')?.text;
           console.log(JSON.stringify({ count: messages.length, text }, null, 2));
           JS
-          node /tmp/sdk-query.mjs
+          node sdk-query.mjs
           echo "exit=$?" >> "$GITHUB_OUTPUT"
 
       - name: Verdict
@@ -118,9 +127,5 @@ jobs:
             echo "| claude -p 'Reply…' | exit ${{ steps.prompt.outputs.exit }} |"
             echo "| sdk.query() | exit ${{ steps.query.outputs.exit }} |"
             echo
-            if [ "${{ steps.prompt.outputs.exit }}" = "0" ] && [ -n "$(cat /tmp/sdk-query.mjs >/dev/null 2>&1; echo)" ]; then
-              echo "**Verdict: SDK binary + Node wrapper both work on standard Linux.**"
-            else
-              echo "**Verdict: see exit codes above; the prompt/query steps are the discriminator.**"
-            fi
+            echo "See job log for full stdout/stderr of each step."
           } >> "$GITHUB_STEP_SUMMARY"
